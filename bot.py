@@ -1,11 +1,12 @@
-import asyncio
+import json
 import os
 import random
+from urllib.parse import quote
+import aiohttp
 from aiohttp import web
 import discord
 from discord import app_commands
 from discord.ext import commands
-from duckduckgo_search import DDGS
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 
@@ -25,7 +26,6 @@ class MemeBot(commands.Bot):
 bot = MemeBot()
 
 
-# --- 微型網頁伺服器（供 Render 健康檢查與 UptimeRobot 喚醒）---
 async def handle_ping(request):
   return web.Response(text="MemeBot is alive!")
 
@@ -41,73 +41,92 @@ async def start_web_server():
   print(f"Web server started on port {port}")
 
 
-# 同步搜尋函式（放到背景執行緒執行，避免卡住 Discord 機器人）
-def search_chinese_memes(query: str, max_results: int = 30):
-  with DDGS() as ddgs:
-    results = list(
-        ddgs.images(
-            keywords=query,
-            region="tw-tzh",  # 鎖定繁體中文地區結果（台灣/香港梗圖最齊）
-            safesearch="moderate",
-            max_results=max_results,
-        )
-    )
-    return results
+# 透過公開代理跳板向 memes.tw/wtf/api 取得資料，繞過 Render 機房 IP 封鎖
+async def fetch_memes_tw_page(session: aiohttp.ClientSession, page: int):
+  target_url = f"https://memes.tw/wtf/api?page={page}"
+  encoded_url = quote(target_url, safe="")
+
+  # 準備多個免費中轉接口輪流嘗試
+  proxies = [
+      f"https://api.allorigins.win/raw?url={encoded_url}",
+      f"https://api.codetabs.com/v1/proxy?quest={encoded_url}",
+      target_url,  # 最後嘗試直連
+  ]
+
+  headers = {
+      "User-Agent": (
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+      ),
+      "Accept": "application/json",
+  }
+
+  for proxy_url in proxies:
+    try:
+      async with session.get(proxy_url, headers=headers, timeout=12) as resp:
+        if resp.status == 200:
+          text = await resp.text()
+          data = json.loads(text)
+          if isinstance(data, list):
+            return data
+          elif isinstance(data, dict) and "data" in data:
+            return data["data"]
+    except Exception as e:
+      print(f"跳板 {proxy_url[:30]} 失敗：{e}")
+      continue
+  return []
 
 
 @bot.tree.command(
-    name="meme", description="隨機發送一張繁體中文梗圖，或輸入關鍵字搜尋"
+    name="meme", description="從梗圖倉庫隨機抽圖，或輸入關鍵字搜尋"
 )
-@app_commands.describe(keyword="輸入想搜尋的中文關鍵字（例如：貓咪、返工、上班、崩潰）")
+@app_commands.describe(keyword="輸入想搜尋的關鍵字（例如：貓咪、上班、工程師）")
 async def meme(interaction: discord.Interaction, keyword: str = None):
   await interaction.response.defer()
 
   try:
-    if keyword:
-      # 有輸入關鍵字：自動組合「關鍵字 + 梗圖」，精準搵出中文迷因
-      search_query = f"{keyword.strip()} 梗圖"
-    else:
-      # 無輸入關鍵字：從熱門中文迷因主題隨機抽一個去搜
-      random_topics = [
-          "每日 梗圖",
-          "好笑 梗圖",
-          "迷因 梗圖",
-          "貓咪 梗圖",
-          "上班 梗圖",
-          "地獄 梗圖",
-      ]
-      search_query = random.choice(random_topics)
+    all_memes = []
+    async with aiohttp.ClientSession() as session:
+      # 抓取前 3 頁（約 60~90 張近期梗圖）
+      for page in range(1, 4):
+        page_data = await fetch_memes_tw_page(session, page)
+        if page_data:
+          all_memes.extend(page_data)
 
-    # 透過 asyncio.to_thread 執行搜尋
-    results = await asyncio.to_thread(search_chinese_memes, search_query, 30)
-
-    # 過濾掉無效連結或無法在 Discord 顯示的圖片網址
-    valid_results = [
-        r
-        for r in results
-        if r.get("image")
-        and r["image"].startswith("http")
-        and not r["image"].endswith(".svg")
-    ]
-
-    if not valid_results:
+    if not all_memes:
       await interaction.followup.send(
-          f"搵唔到與「**{keyword}**」相關嘅中文梗圖，試下換個簡短啲嘅關鍵字！"
+          "目前所有中轉通道皆無法連線至梗圖倉庫（可能跳板暫時繁忙或被擋），請稍後再試。"
       )
       return
 
-    chosen = random.choice(valid_results)
-    title = chosen.get("title") or f"{keyword or '隨機'}梗圖"
-    image_url = chosen.get("image")
-    source_url = chosen.get("url") or "https://memes.tw"
-    source_name = chosen.get("source") or "網路梗圖"
+    if keyword:
+      kw = keyword.strip().lower()
+      filtered_memes = [
+          m
+          for m in all_memes
+          if kw in str(m.get("title", "")).lower()
+          or kw in str(m.get("hashtag", "")).lower()
+      ]
+      if not filtered_memes:
+        await interaction.followup.send(
+            f"梗圖倉庫近期貼文中找不到與「**{keyword}**」相關的梗圖，換個關鍵字試試看吧！"
+        )
+        return
+      chosen = random.choice(filtered_memes)
+    else:
+      chosen = random.choice(all_memes)
+
+    title = chosen.get("title") or "無標題梗圖"
+    image_url = chosen.get("src")
+    page_url = chosen.get("url", "https://memes.tw")
+    author = chosen.get("author", {}).get("name", "匿名創作者")
 
     embed = discord.Embed(
-        title=title[:256], url=source_url, color=discord.Color.orange()
+        title=title, url=page_url, color=discord.Color.orange()
     )
-    embed.set_image(url=image_url)
+    if image_url:
+      embed.set_image(url=image_url)
 
-    footer_text = f"來源：{source_name}"
+    footer_text = f"作者：{author} | 來源：梗圖倉庫"
     if keyword:
       footer_text = f"搜尋關鍵字：{keyword} | " + footer_text
     embed.set_footer(text=footer_text)
@@ -115,7 +134,7 @@ async def meme(interaction: discord.Interaction, keyword: str = None):
     await interaction.followup.send(embed=embed)
 
   except Exception as e:
-    await interaction.followup.send(f"搜尋時發生錯誤：`{e}`")
+    await interaction.followup.send(f"發生錯誤：`{e}`")
 
 
 bot.run(TOKEN)
