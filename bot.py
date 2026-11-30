@@ -1,22 +1,12 @@
 import os
 import random
-import aiohttp
 from aiohttp import web
+from curl_cffi.requests import AsyncSession
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 TOKEN = os.getenv("DISCORD_TOKEN")
-
-# 模擬一般瀏覽器標頭，避免被 memes.tw 防火牆當成爬蟲擋掉
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        " (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    ),
-    "Accept": "application/json, text/plain, */*",
-    "Referer": "https://memes.tw/wtf",
-}
 
 
 class MemeBot(commands.Bot):
@@ -34,6 +24,7 @@ class MemeBot(commands.Bot):
 bot = MemeBot()
 
 
+# --- 微型網頁伺服器（供 Render 健康檢查與 UptimeRobot 喚醒）---
 async def handle_ping(request):
   return web.Response(text="MemeBot is alive!")
 
@@ -49,6 +40,7 @@ async def start_web_server():
   print(f"Web server started on port {port}")
 
 
+# --- 梗圖斜線指令 ---
 @bot.tree.command(
     name="meme", description="隨機發送一張梗圖，或輸入關鍵字搜尋特定梗圖"
 )
@@ -59,63 +51,17 @@ async def meme(interaction: discord.Interaction, keyword: str = None):
 
   try:
     last_status = None
-    async with aiohttp.ClientSession(headers=HEADERS) as session:
-      all_memes = []
+    all_memes = []
+
+    # 使用 curl_cffi 模擬真實 Chrome 瀏覽器指紋繞過 Cloudflare
+    async with AsyncSession(impersonate="chrome") as session:
       for page in range(1, 4):
-        async with session.get(api_url, params={"page": page}) as resp:
-          last_status = resp.status
-          if resp.status == 200:
-            data = await resp.json(content_type=None)
-            if isinstance(data, list):
-              all_memes.extend(data)
-            elif isinstance(data, dict) and "data" in data:
-              all_memes.extend(data["data"])
-          else:
-            print(f"API 請求失敗，Page {page} 狀態碼：{resp.status}")
-
-    if not all_memes:
-      await interaction.followup.send(
-          f"目前無法從梗圖倉庫取得資料（HTTP 狀態碼：`{last_status}`），請稍後再試。"
-      )
-      return
-
-    if keyword:
-      kw = keyword.strip().lower()
-      filtered_memes = [
-          m
-          for m in all_memes
-          if kw in str(m.get("title", "")).lower()
-          or kw in str(m.get("hashtag", "")).lower()
-      ]
-      if not filtered_memes:
-        await interaction.followup.send(
-            f"找不到與「**{keyword}**」相關的近期梗圖，換個關鍵字試試看吧！"
+        resp = await session.get(
+            api_url,
+            params={"page": page},
+            headers={"Referer": "https://memes.tw/wtf"},
+            timeout=15,
         )
-        return
-      chosen = random.choice(filtered_memes)
-    else:
-      chosen = random.choice(all_memes)
-
-    title = chosen.get("title") or "無標題梗圖"
-    image_url = chosen.get("src")
-    page_url = chosen.get("url", "https://memes.tw")
-    author = chosen.get("author", {}).get("name", "匿名創作者")
-
-    embed = discord.Embed(
-        title=title, url=page_url, color=discord.Color.orange()
-    )
-    if image_url:
-      embed.set_image(url=image_url)
-
-    footer_text = f"作者：{author} | 來源：梗圖倉庫"
-    if keyword:
-      footer_text = f"搜尋關鍵字：{keyword} | " + footer_text
-    embed.set_footer(text=footer_text)
-
-    await interaction.followup.send(embed=embed)
-
-  except Exception as e:
-    await interaction.followup.send(f"發生錯誤：`{e}`")
-
-
-bot.run(TOKEN)
+        last_status = resp.status_code
+        if resp.status_code == 200:
+          data
