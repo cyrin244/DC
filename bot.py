@@ -6,8 +6,17 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-# 從環境變數讀取 Token（更安全，避免把 Token 直接寫死上傳到 GitHub）
 TOKEN = os.getenv("DISCORD_TOKEN")
+
+# 模擬一般瀏覽器標頭，避免被 memes.tw 防火牆當成爬蟲擋掉
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        " (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://memes.tw/wtf",
+}
 
 
 class MemeBot(commands.Bot):
@@ -19,14 +28,12 @@ class MemeBot(commands.Bot):
   async def setup_hook(self):
     await self.tree.sync()
     print(f"已同步斜線指令，登入身分：{self.user}")
-    # 啟動背景網頁伺服器供 Render 健康檢查與喚醒使用
     self.loop.create_task(start_web_server())
 
 
 bot = MemeBot()
 
 
-# --- 微型網頁伺服器（供雲端平台健康檢查）---
 async def handle_ping(request):
   return web.Response(text="MemeBot is alive!")
 
@@ -36,14 +43,12 @@ async def start_web_server():
   app.router.add_get("/", handle_ping)
   runner = web.AppRunner(app)
   await runner.setup()
-  # Render 會自動分配 PORT 環境變數，預設 8080
   port = int(os.getenv("PORT", 8080))
   site = web.TCPSite(runner, "0.0.0.0", port)
   await site.start()
   print(f"Web server started on port {port}")
 
 
-# --- 梗圖斜線指令 ---
 @bot.tree.command(
     name="meme", description="隨機發送一張梗圖，或輸入關鍵字搜尋特定梗圖"
 )
@@ -53,20 +58,24 @@ async def meme(interaction: discord.Interaction, keyword: str = None):
   api_url = "https://memes.tw/wtf/api"
 
   try:
-    async with aiohttp.ClientSession() as session:
+    last_status = None
+    async with aiohttp.ClientSession(headers=HEADERS) as session:
       all_memes = []
       for page in range(1, 4):
         async with session.get(api_url, params={"page": page}) as resp:
+          last_status = resp.status
           if resp.status == 200:
-            data = await resp.json()
+            data = await resp.json(content_type=None)
             if isinstance(data, list):
               all_memes.extend(data)
             elif isinstance(data, dict) and "data" in data:
               all_memes.extend(data["data"])
+          else:
+            print(f"API 請求失敗，Page {page} 狀態碼：{resp.status}")
 
     if not all_memes:
       await interaction.followup.send(
-          "目前無法從梗圖倉庫取得資料，請稍後再試。"
+          f"目前無法從梗圖倉庫取得資料（HTTP 狀態碼：`{last_status}`），請稍後再試。"
       )
       return
 
